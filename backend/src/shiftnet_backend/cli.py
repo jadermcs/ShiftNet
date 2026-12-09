@@ -11,6 +11,7 @@
   shiftnet reject <candidate-id> [--note …]
   shiftnet relations suggest [cloud mouse …]   propose WordNet relations with LexSPLADE (all senses if none given)
   shiftnet relations show cloud.n.02           the stored suggestions for a sense
+  shiftnet define [--definer module:factory]   propose glosses for pending candidates (definition model; a stub for now)
   shiftnet bulk <stage> --workdir DIR          candidate senses for the N most frequent lemmas:
                                                download, count, vocab, sample, encode, cluster, import, status
 
@@ -199,19 +200,37 @@ def cmd_bulk(a: argparse.Namespace) -> int:
 
         enc = Encoder(a.model, device=a.device, batch_size=a.batch_size, dtype=a.dtype)
         bulk.encode(w, enc, shard=a.shard, shards=a.shards, k=a.topk)
+    elif a.stage == "tag":
+        bulk.tag(w, tagger=a.tagger, workers=a.workers)
     elif a.stage == "cluster":
         bulk.cluster_all(w, threshold=a.threshold, min_size=a.min_size, min_usages=a.min_usages,
-                         max_usages=a.max_usages, seed=a.seed, workers=a.workers)
+                         max_usages=a.max_usages, seed=a.seed, workers=a.workers, by_pos=a.by_pos,
+                         runs_dir=a.runs or ("runs-pos" if a.by_pos else "runs"))
+    elif a.stage == "drop":
+        from .discovery.store import drop_bulk_runs
+
+        with db.transaction(a.db) as conn:
+            _print(drop_bulk_runs(conn, a.tag or w.resolve().name))
     elif a.stage == "import":
         from .discovery.encoder import Encoder
 
         n = bulk.import_runs(
             lambda write: db.transaction(a.db) if write else db.reader(a.db),
             w, a.tag or w.resolve().name, lambda: Encoder(a.model, device=a.device, batch_size=a.batch_size),
+            runs_dir=a.runs or "runs",
         )
         print(f"Stored {n} runs")
     else:
         _print(bulk.describe(w))
+    return 0
+
+
+def cmd_define(a: argparse.Namespace) -> int:
+    from .discovery.define import conn_factory, define_candidates, load_definer
+
+    definer = load_definer(a.definer)
+    stats = define_candidates(conn_factory(a.db), definer, lemma=a.lemma, limit=a.limit, batch=a.batch, redo=a.redo)
+    print(f"{definer.name}: {stats['defined']} of {stats['candidates']} candidates got a proposed gloss")
     return 0
 
 
@@ -243,6 +262,14 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--port", type=int, default=8000)
     s.add_argument("--static", help="also serve this built app directory (app/dist) at /")
     s.set_defaults(fn=cmd_serve)
+
+    s = sub.add_parser("define", help="propose glosses for pending candidates with the definition model")
+    s.add_argument("--definer", default="stub", help="stub (default: defines nothing yet), or module:factory")
+    s.add_argument("--lemma", help="only this word's candidates")
+    s.add_argument("--limit", type=int, help="at most this many candidates")
+    s.add_argument("--batch", type=int, default=32, help="usage pairs per call to the model")
+    s.add_argument("--redo", action="store_true", help="also candidates that already have a proposed gloss")
+    s.set_defaults(fn=cmd_define)
 
     s = sub.add_parser("seed", help="load the sample lexicon into an empty database")
     s.set_defaults(fn=cmd_seed)
@@ -312,7 +339,8 @@ def parser() -> argparse.ArgumentParser:
     s.set_defaults(fn=cmd_relations_show)
 
     s = sub.add_parser("bulk", help="candidate senses for the N most frequent lemmas of fineweb-edu, in stages")
-    s.add_argument("stage", choices=["download", "count", "vocab", "sample", "encode", "cluster", "import", "status"])
+    s.add_argument("stage", choices=["download", "count", "vocab", "sample", "encode", "tag", "cluster", "import", "drop",
+                                     "status"])
     s.add_argument("--workdir", required=True, help="where every stage reads and writes")
     s.add_argument("--workers", type=int, default=os.cpu_count(), help="processes for count, sample, cluster")
     s.add_argument("--seed", type=int, default=42)
@@ -335,7 +363,10 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--min-size", type=int, default=10, help="cluster: smaller clusters are left unclustered")
     s.add_argument("--min-usages", type=int, default=50, help="cluster: lemmas with fewer usages are skipped")
     s.add_argument("--max-usages", type=int, default=2500, help="cluster: at most this many usages per lemma")
-    s.add_argument("--tag", help="import: run label stored as params.bulk (default: the workdir's name)")
+    s.add_argument("--tag", help="import / drop: run label stored as params.bulk (default: the workdir's name)")
+    s.add_argument("--tagger", default="spacy:en_core_web_sm", help="tag: spacy:<model> (default en_core_web_sm)")
+    s.add_argument("--by-pos", action="store_true", help="cluster: cluster each part of speech apart (needs the tag stage)")
+    s.add_argument("--runs", help="cluster / import: runs directory in the workdir (default: runs, or runs-pos with --by-pos)")
     s.set_defaults(fn=cmd_bulk)
 
     s = sub.add_parser("reject", help="discard the candidate")

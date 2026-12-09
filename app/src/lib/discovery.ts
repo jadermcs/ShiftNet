@@ -44,6 +44,10 @@ export interface CorpusUsage {
 export interface Candidate {
   id: string;
   run_id: string;
+  /** Part of speech of its usages, when the word was clustered per part of speech. */
+  pos: Pos | null;
+  /** Usages clustered in its run (all of the word, or all of one part of speech). */
+  run_usages: number;
   cluster: number;
   size: number;
   status: CandidateStatus;
@@ -58,6 +62,11 @@ export interface Candidate {
   nearest_gloss: string | null;
   nearest_pos: Pos | null;
   nearest_sense_num: number | null;
+  /** A gloss proposed by the definition model from two typical usages (`shiftnet define`). */
+  proposed_gloss: string | null;
+  gloss_model: string | null;
+  /** Whether the model read its two usages as one sense (1 / 0), null when it did not say. */
+  gloss_same_sense: number | null;
   /** The sense matched or created on review. */
   sense_id: string | null;
   review_note: string | null;
@@ -69,6 +78,7 @@ export interface Candidate {
 export interface DiscoveryRun {
   id: string;
   lemma: string;
+  pos: Pos | null;
   forms: string[];
   corpus: string;
   dumps: string[];

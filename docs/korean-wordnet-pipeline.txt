@@ -1,0 +1,676 @@
+BUILDING A KOREAN WORDNET FROM A WEB CORPUS
+===========================================
+
+A self-contained plan to build a Korean wordnet in the traditional (Princeton WordNet) style:
+synsets of Korean words that share a meaning, each with a definition, examples and semantic
+relations, linked to English and other wordnets through the Collaborative Interlingual Index
+(CILI). Senses are discovered automatically from a large Korean web corpus, proposed
+definitions come from a reasoning model, and a person reviews everything in a web interface
+before it enters the wordnet. The wordnet has no time dimension: no dates, no sense history.
+Reviewers can be people or AI agents, using the same actions; every decision records which,
+so each synset, sense and relation carries a human-reviewed or machine-reviewed flag. Every
+sense is also annotated with its polarity (positive / negative / neutral, with scores), from its
+feature words and from seed words provided with the project.
+
+Contents
+  1. Overview
+  2. What the result looks like (data model)
+  3. Requirements
+  4. Pipeline, step by step
+  5. Linking to English through the Interlingual Index
+  6. The web interface
+  7. Export
+  8. Quality checks
+  9. Costs and scale
+  10. Decisions to make before starting
+  11. Sense polarity
+
+
+1. OVERVIEW
+-----------
+
+   Korean web corpus
+        │
+   1 Analyse ─── morphological analysis of every sentence: lemma + part of speech per morpheme
+        │
+   2 Vocabulary ─ the N most frequent content lemmas (nouns, verbs, adjectives, adverbs)
+        │
+   3 Sample ──── up to 2,000 sentences per lemma and part of speech
+        │
+   4 Encode ──── a contextual vector for the target word in each sentence (GPU)
+        │
+   5 Cluster ─── per lemma and part of speech: each cluster is a candidate sense
+        │
+   6 Describe ── top terms, typical and borderline sentences per candidate
+        │
+   7 Define ──── a reasoning model reads pairs of sentences: proposes a gloss, flags clusters
+        │        that mix senses, and pairs of clusters that are one sense
+        │
+   8 Link ────── propose an ILI concept (and so English synsets) for each candidate
+        │
+   9 Synsets ─── group candidate senses of different lemmas into synsets (synonyms)
+        │
+  10 Review ──── people and AI agents accept, edit, merge, split or reject (web interface /
+        │        API); each decision is flagged human-reviewed or machine-reviewed
+        │
+  11 Relations ─ hypernymy and the other relations, proposed from ILI and the model, reviewed
+        │
+  12 Polarity ── positive / negative / neutral per sense, from its feature words and the seed
+        │        words, propagated through synonyms and antonyms, reviewed (section 11)
+        │
+  13 Export ──── WN-LMF XML (the Global WordNet Association format) + a polarity table
+
+Steps 1-6 run once, in batch, on a machine with a GPU. Steps 7-9 and the automatic part of 12
+run in batch and again whenever reviewers change something. Steps 10-12 are review work (people
+and agents) supported by the interface.
+
+Two starting points, both covered:
+  A. From scratch: no existing Korean wordnet. Every synset comes from discovery.
+  B. Seeded: an existing Korean wordnet (e.g. KorLex, KAIST Korean WordNet) is imported first.
+     Discovery then confirms its senses with corpus examples, adds missing senses and words,
+     and the existing ILI links come for free. Check the resource's licence before using it.
+
+
+2. WHAT THE RESULT LOOKS LIKE (DATA MODEL)
+-----------------------------------------
+
+The wordnet, as in Princeton WordNet / WN-LMF:
+
+  lexical_entry   id, lemma (dictionary form, e.g. 구름, 흐리다), pos (n, v, a, r)
+  synset          id, pos, ili (e.g. 'i35545' or null), definition, status
+  sense           id, entry_id, synset_id, order within the entry, status
+  synset_example  synset_id, text, source (corpus URL or 'editor')
+  synset_relation source_synset, target_synset, type (hypernym, hyponym, meronym (part),
+                  holonym, similar, antonym*, also, ...)        *antonymy is a sense relation
+  sense_relation  source_sense, target_sense, type (antonym, derivation, ...)
+  sense_polarity  sense_id, pos_score, neg_score, obj_score (each 0-1, summing to 1), label
+                  (positive / negative / neutral / mixed), coverage, method (seed, features,
+                  propagation, model, manual), evidence (matched words and weights, propagation
+                  path), status and review flag as for every other object (section 11)
+
+  A synset groups senses of different lemmas that mean the same thing (synonyms), e.g. the
+  synset for "a mass of water droplets in the sky" has the senses 구름 (n). The definition and
+  examples belong to the synset; the word belongs to the sense.
+
+Discovery staging (not exported):
+
+  candidate       id, lemma, pos, size (sentences in the cluster), top_terms, status
+                  (pending / accepted / merged / rejected), proposed_definition,
+                  proposed_ili, proposed_synset, model_flags (e.g. 'mixed senses'), note
+  usage           id, candidate_id, sentence, target_start, target_end, url, typicality
+                  (cosine to the cluster centroid), kept for display: 15 typical + 5 borderline
+  reviewer        id, kind (human | machine), name; for machines also model and version,
+                  and the prompt / policy version used
+  review_log      reviewer_id, kind (human | machine), when, object (candidate, synset, sense,
+                  relation, ILI link), action (accept, merge, split, edit, reject, confirm,
+                  overturn), before/after, rationale (free text; required for machines),
+                  confidence (0-1, machines)
+
+Review state, on every synset, sense, synset relation, sense relation and ILI link:
+
+  status        proposed          made by the pipeline, nobody has looked at it
+                machine-reviewed  accepted (or edited) by an AI agent, no person has checked it
+                human-reviewed    accepted (or edited) by a person; also a machine decision a
+                                  person confirmed
+                imported          from a seed resource
+                rejected          (kept in staging, with the reason)
+  reviewed_by   reviewer id of the deciding review;  reviewed_kind  human | machine
+
+  Flags are per object: a synset can be human-reviewed while one of its relations is only
+  machine-reviewed. Editing an object resets its flag to the editor's kind.
+
+Rules
+  - A human decision is final for agents: an agent never overturns or edits a human-reviewed
+    object; it can only leave a comment for a person.
+  - A person can confirm a machine decision (machine-reviewed -> human-reviewed, recorded as a
+    human review) or overturn it (the machine decision stays in the log).
+  - An agent does not review proposals it made itself (e.g. definitions written by the same
+    model in step 7): use a different model or prompt for reviewing than for proposing, and
+    record both.
+  - Export can include machine-reviewed objects or not (section 7); the flag is exported too.
+
+
+3. REQUIREMENTS
+---------------
+
+Hardware
+  - Batch machine: 1+ GPU with 16 GB (encoding), 16+ CPU cores, 64 GB RAM, ~150 GB disk.
+  - Review server: any machine; the database is one SQLite file (~2 GB for 20k lemmas).
+
+Data
+  - Korean web text. FineWeb-2 (Hugging Face: HuggingFaceFW/fineweb-2) has Korean in Hangul
+    script (config kor_Hang at the time of writing; check the dataset card). A few million
+    documents are enough: 20k lemmas x 2,000 sentences needs ~40M sentences, and frequent
+    lemmas reach their quota quickly; rare ones decide how much text is needed.
+    Other sources: Korean Wikipedia, news corpora, the Modu corpus (NIKL; licence required).
+  - CILI: github.com/globalwordnet/cili (ili.ttl, and maps from Princeton WordNet 3.0 synset
+    offsets to ILI ids, ili-map-pwn30.tab). Check the current file names in the repository.
+  - English wordnet with ILI ids: Open English WordNet (installable with the `wn` Python
+    package as oewn:2024, or later); every synset carries its ILI id.
+  - Optional seed (start B): a Korean wordnet mapped to Princeton WordNet offsets.
+
+Software (Python 3.11+ unless noted)
+  - datasets, pyarrow: reading the corpus.
+  - kiwipiepy (Kiwi): Korean morphological analysis with character offsets and Sejong POS tags.
+    Alternative: MeCab-ko with mecab-ko-dic.
+  - torch + transformers: the encoder (step 4).
+  - numpy, scipy: clustering (average linkage, scipy.cluster.hierarchy or a nearest-neighbour
+    chain implementation).
+  - wn: Open English WordNet, ILI ids, and validating the exported WN-LMF.
+  - SQLite (built into Python): the database.
+  - Web interface: a small HTTP API (e.g. Starlette or FastAPI) over SQLite and a single-page
+    app (e.g. React + Vite). Section 6 describes the pages.
+
+Models
+  - Contextual encoder for Korean (step 4). Best: a LexSPLADE-style model (sparse vector over a
+    vocabulary for a marked target word, so clusters can be described by words). It must have a
+    vocabulary covering Hangul: train or fine-tune one on a Korean / multilingual masked-language
+    model (e.g. KLUE-RoBERTa, XLM-R). Fallback: any contextual encoder (dense vectors of the
+    target token); then describe clusters with the most frequent co-occurring lemmas instead
+    of vector terms.
+  - Reasoning model for definitions (step 7): reads two usages of a word (same or different
+    senses) and returns a definition of the word in each usage and whether the two usages share
+    a sense. It must read and write Korean. Interface in step 7.
+
+
+4. PIPELINE, STEP BY STEP
+-------------------------
+
+Work directory layout (batch machine):
+
+  work/
+    corpus/            downloaded parquet files
+    analysed/          per shard: sentences with morphemes (lemma, pos, start, end)  [step 1]
+    vocab.json         lemmas kept, with counts and surface forms                    [step 2]
+    usages/            Arrow files: lemma, pos, sentence, target span, doc id, url   [step 3]
+    vectors/           memory-mapped top-k sparse vectors, one row per usage          [step 4]
+    candidates/        clusters per lemma x pos, as JSON lines                        [steps 5-6]
+
+Every step reads the previous step's output, writes its own, and can be re-run or resumed
+(write per shard; skip shards already written).
+
+STEP 1  Analyse the corpus
+
+  - Split documents into sentences. Korean sentences end with . ? ! (often after 다/요/까) or a
+    line break; split on [.?!] followed by whitespace, regardless of the next character, or use
+    Kiwi's sentence splitter. Drop very short sentences (< 6 eojeol: menus, headings) and
+    repeated sentences within a document.
+  - Run Kiwi on each sentence. For every morpheme keep: surface span (start, end), lemma
+    (dictionary form: 흐렸다 -> 흐리다), Sejong tag.
+  - Korean space-separated units (eojeol) contain the word plus particles or endings
+    (구름이, 구름을, 흐려서). The target of a usage is the content morpheme: 구름 in 구름이.
+    Record its character span; use the same span everywhere (encoder markers, highlighting).
+  - Part of speech, from Sejong tags:
+        NNG (common noun)                         -> n
+        VV  (verb)                                -> v
+        VA  (descriptive adjective)               -> a
+        MAG (general adverb)                      -> r
+        noun + 하다/되다 (XSV/XSA after NNG)       -> the verb/adjective lemma 공부하다 (v),
+                                                     as Korean dictionaries list them
+        NNP (proper noun), NNB, NR, particles (J*), endings (E*), suffixes (X*), MM, IC, SL...
+                                                  -> not targets
+  - Parallelise per shard of documents, one process per core.
+
+STEP 2  Vocabulary
+
+  - Count (lemma, pos) over the analysed corpus. Keep the top N (e.g. 20,000) with at least
+    ~100 occurrences, excluding lemmas that are mostly proper nouns, numbers, Latin-script
+    words or single syllables that are mostly function-like (check the top of the list by hand).
+  - Homographs: one surface form can belong to several lemmas (e.g. 감 persimmon / feeling,
+    both NNG: same lemma, different senses - left to clustering; but 나는 = 나(I)+는 or
+    날다(fly)+는: different lemmas - Kiwi decides in context). Trust the analyzer here and
+    measure its accuracy (section 8).
+
+STEP 3  Sample usages
+
+  - For each (lemma, pos), take up to 2,000 usages, uniformly at random over the corpus, at most
+    2 per document, no repeated sentence. Time does not matter, so no balancing across crawl
+    dates; balancing across sources/domains (news, forums, encyclopedic) is worth it if the
+    corpus mixes them.
+  - Trim each sentence to the encoder's limit around the target (e.g. 64 tokens of the encoder's
+    tokenizer), cutting at eojeol boundaries, target roughly centred.
+  - Store: lemma, pos, sentence, target_start, target_end, doc id, url.
+
+STEP 4  Encode
+
+  - Mark the target in the sentence for the encoder: "... <t>구름</t>이 많이 ..." (no spaces
+    inside the markers if the tokenizer is byte-level BPE or SentencePiece).
+  - Run the encoder on GPU in large batches (bfloat16). Keep the top-k dimensions per usage
+    (k = 128 of a sparse vector: ~512 bytes per usage) in memory-mapped arrays; checkpoint
+    every few thousand rows so a crash resumes.
+  - Scale: ~1,000 usages/s on one 16 GB consumer GPU for a large (~350M parameter) encoder;
+    40M usages = ~11 hours.
+
+STEP 5  Cluster (per lemma and part of speech)
+
+  - For each (lemma, pos) with >= 50 usages: L2-normalise the vectors, compute cosine
+    similarities, average-linkage agglomerative clustering, cut where the average similarity
+    drops below a threshold (0.35 worked for an English LexSPLADE model: same-sense pairs score
+    ~0.6-0.9, different senses ~0.1-0.2; re-tune on a Korean development set, section 8).
+  - Drop clusters with < 10 usages (noise); their usages can join the nearest kept cluster if
+    similar enough.
+  - Cap at ~2,500 usages per (lemma, pos) (quadratic memory); one process per core.
+
+STEP 6  Describe each candidate
+
+  - Top terms: strongest dimensions of the centroid, excluding the lemma's own forms (with a
+    dense encoder: most frequent content lemmas in the cluster's sentences).
+  - Typicality of each usage: cosine to the centroid. Keep the 15 most typical and the 5 least
+    typical ("borderline") usages for review; count the rest.
+  - Store candidates and kept usages in the database (staging tables, section 2).
+
+STEP 7  Define (reasoning model)
+
+  Interface:
+      define(pairs) -> results
+      pair   = { lemma, pos, a: {sentence, start, end}, b: {sentence, start, end} }
+      result = { definition_a, definition_b, same_sense: true | false | null } or null
+
+  Three uses:
+  a) Proposed definition. For each candidate, send its two most typical usages (expected: same
+     sense). definition_a becomes the candidate's proposed definition. If same_sense is false,
+     flag the candidate "possibly mixed".
+  b) Purity check. Send a few pairs (typical x borderline) from the same candidate. Several
+     "different sense" answers -> flag "split?".
+  c) Merge check. For the candidates of one lemma, send the most typical usage of each pair of
+     candidates. "same sense" -> flag "merge?" (clustering often splits one sense by topic).
+
+  Write definitions in WordNet style: a short gloss, no example, no lemma in the definition.
+  Batch the calls; store each answer as it comes back so the step can resume.
+
+STEP 8  Link to the Interlingual Index (section 5)
+
+  Propose an ILI concept per candidate: from a seed wordnet if present (start B), otherwise from
+  English candidates found through translation and gloss similarity. Stored as proposed_ili.
+
+STEP 9  Form synsets (synonyms across lemmas)
+
+  A traditional wordnet groups senses of different words into one synset. Proposals:
+  - Same ILI: candidates of different lemmas with the same accepted ILI concept and the same
+    pos go into one synset.
+  - Vector similarity: centroids of candidates of different lemmas (same pos) with high cosine
+    similarity AND each other's lemma among their top terms (substitutability) -> propose the
+    same synset.
+  - Definition check: ask the reasoning model (step 7 interface, one usage of each candidate,
+    the lemmas differ) whether the two usages share a sense.
+  Proposals are shown in review; nothing is merged automatically.
+
+STEP 10  Review (section 6)
+
+  Reviewers are people (web interface) or AI agents (the same actions through the HTTP API,
+  section 6.5). A reviewer goes through candidates (most frequent lemmas first) and decides,
+  per candidate:
+  - New synset: accept with the proposed definition (edited as needed), choose 1-3 examples
+    from the typical usages, confirm or change the ILI link.
+  - Add to an existing synset: the candidate is a synonym of a reviewed synset (proposal from
+    step 9): its lemma becomes a new sense of that synset.
+  - Same as an existing sense of the lemma: merge into it (adds examples only).
+  - Merge with another candidate / split a mixed candidate (re-cluster its usages into 2).
+  - Reject: noise, a proper name, a fixed expression, an error of the analyzer; note why.
+
+  Every decision is stored with the reviewer's kind (human / machine), so the result is
+  flagged human-reviewed or machine-reviewed (section 2). A practical split:
+  - Agents take a first pass over everything, with a rationale and a confidence per decision.
+  - People review in priority order: low-confidence machine decisions, disagreements between
+    agents (two agents reviewing the same item differently), splits and merges, frequent
+    lemmas, and a random sample of high-confidence machine decisions (to measure agent
+    accuracy, section 8).
+  - Agents can also be asked for a second opinion on human decisions; disagreements go to a
+    second person, never overwrite.
+
+STEP 11  Relations
+
+  - From ILI: if two reviewed Korean synsets link to English synsets that are related
+    (hypernym, part ...), propose the same relation between the Korean synsets.
+  - From the model: for synsets without ILI, ask for hypernyms (definition-based: "X is a kind
+    of ...") and match the answer to existing synsets.
+  - Antonymy and derivation are sense relations (between words): propose from the model and
+    morphology (e.g. 행복 -> 행복하다).
+  - All relations are proposals until reviewed. Check for cycles in hypernymy before accepting.
+
+STEP 12  Polarity (section 11)
+
+  Annotate every sense with its polarity from its feature words (step 6) and the provided seed
+  and feature word lists, propagate through synonyms, similar-to and antonyms, check with the
+  reasoning model, and review. Re-run the automatic part after reviews change senses, synsets
+  or relations; reviewed polarities are never overwritten.
+
+STEP 13  Export (section 7)
+
+
+5. LINKING TO ENGLISH THROUGH THE INTERLINGUAL INDEX
+---------------------------------------------------
+
+5.1 The idea
+
+CILI (Global WordNet Association) gives every concept a language-independent id (i35545 ...).
+Wordnets in many languages attach their synsets to these ids, so the Korean synset for "a mass
+of water droplets floating in the sky" and the English synset {cloud} carry the same ILI id. The
+link is between synsets (concepts), not words: 구름 and "cloud" each keep their own senses.
+
+   Korean synset ko-0001-n  {구름}  ili=i35545  <── same ILI ──>  English synset {cloud}  ili=i35545
+
+Through the ILI, the Korean wordnet is also linked to every other wordnet that uses it.
+
+5.2 Getting ILI ids
+
+  English side: Open English WordNet synsets already carry ILI ids (the `wn` package:
+  synset.ili). Load them into a lookup table: ili -> (English synset id, lemmas, definition).
+
+  Start B (seeded): Korean wordnets built from Princeton WordNet record a PWN synset offset per
+  synset (often PWN 2.0 or 2.1; check the release). Map PWN 2.x offsets to PWN 3.0 with the
+  standard WordNet sense mappings, then 3.0 offsets to ILI ids with CILI's map. Expect most,
+  not all, synsets to map; keep the rest with ili = null. If the Korean wordnet is available as
+  WN-LMF with ILI ids (e.g. through the Open Multilingual Wordnet), use those directly.
+
+  Start A (from scratch), per candidate:
+  1. Translate the lemma to English candidates (a bilingual dictionary, or ask the reasoning
+     model with the candidate's typical usages: "translate the target word as used here").
+  2. Collect the English synsets of those words with the same part of speech.
+  3. Rank them by similarity between the candidate's proposed definition (translated, or
+     written in English by the model) and each English definition; or ask the model to pick
+     the English synset that matches the usages, or "none".
+  4. Store the best one as proposed_ili, with its score, for review.
+
+5.3 Concepts without an ILI id
+
+Korean-specific concepts (or new ones) get ili = null and are marked "new concept". CILI accepts
+proposals for new concepts with an English definition; keep the English definition the model
+wrote for them so they can be proposed later.
+
+5.4 What the link gives
+
+  - Each Korean synset page shows the English synset(s) with the same ILI (lemmas, definition).
+  - Relations can be proposed from English (step 11).
+  - Coverage reports: share of Korean synsets with an ILI, and which English concepts have no
+    Korean synset yet (a to-do list ranked by English frequency).
+
+
+6. THE WEB INTERFACE
+--------------------
+
+A browser app over the database, for searching the wordnet and for reviewing everything the
+pipeline proposes, plus an HTTP API that AI agents use to review with the same actions. Single
+page app + HTTP API; works on a laptop for one reviewer, or on a server for several. Every
+reviewer, human or agent, has an identity (sign-in for people, an API key per agent) so the
+review log records who decided and of what kind.
+
+Review flags are visible everywhere: a badge on every synset, sense, relation and ILI link
+  - "Human-reviewed"    (solid)
+  - "Machine-reviewed"  (outlined, with the agent's name, confidence and rationale on hover)
+  - "Proposed"          (dashed; not part of the published wordnet)
+  - "Imported"
+and a filter on every list: all / human-reviewed only / machine-reviewed only / proposed.
+
+Layout: a sidebar (search box, navigation: Browse, Review, Relations, ILI, Statistics, Export)
+and a main area. Every page has a stable URL so a decision can be discussed by link.
+
+6.1 Search and browse (the published wordnet)
+
+  Search      type a word (Hangul, or a romanisation if supported); suggestions while typing:
+              lemmas with their parts of speech and number of senses. Searching a conjugated
+              form (흐렸다) goes to its lemma (흐리다) through the analyzer. No match: close
+              spellings (edit distance on jamo).
+  Word page   /word/<lemma>: the lemma's senses grouped by part of speech, each with its
+              synset's definition, examples (target highlighted), the other members of the
+              synset (synonyms), and a link to the synset page.
+  Synset page /synset/<id>: members, definition, examples, relations grouped by type
+              (hypernyms as a path up to the top, hyponyms as a list, parts, wholes, similar,
+              antonyms of each member), the ILI id with the linked English synset (lemmas,
+              definition), status (reviewed / imported) and its review history.
+  Hierarchy   /tree: the hypernym hierarchy, expandable from the top concepts down, with counts
+              of hyponyms and members per node.
+
+6.2 Review: discovered candidates
+
+  Word list   /review: lemmas with candidates waiting, ranked by corpus frequency; filters (to
+              review / all, part of speech, has flags), search, counts per lemma.
+  Lemma page  /review/<lemma>: the lemma's candidates grouped by part of speech; for each:
+              - size (sentences) and share of the lemma's usages
+              - top terms (chips)
+              - proposed definition (from the model), editable
+              - most typical sentences (4 shown, up to 15), target highlighted, source link;
+                borderline sentences folded
+              - flags from the model: "possibly mixed", "split?", "merge with candidate 3?"
+              - proposed ILI link with the English synset's lemmas and definition, and the
+                alternatives with their scores
+              - proposed synset (synonyms from other lemmas), if any
+              - the lemma's reviewed senses, to compare
+              Actions (one panel, keyboard shortcuts for speed):
+              - New synset: definition, 1-3 examples picked from the sentences, ILI link
+              - Add to synset: search reviewed synsets of the same part of speech
+              - Same as sense: merge into one of the lemma's reviewed senses
+              - Merge with candidate / Split (re-cluster into two, then review both)
+              - Reject, with a reason (noise, name, expression, analyzer error, other)
+              After a decision, the next candidate opens.
+
+6.3 Review: synsets, relations, ILI
+
+  Synonym proposals  pairs/groups of candidates or senses of different lemmas proposed as one
+                     synset (step 9), with their definitions and two sentences each; accept
+                     (merge into one synset), reject.
+  Relations          proposed relations (step 11) with both synsets' definitions and the
+                     evidence (the English relation through ILI, or the model's answer);
+                     accept / reject / change type. Hypernymy edits show the resulting path and
+                     refuse cycles.
+  ILI queue          Korean synsets with a proposed or missing ILI link: the English candidates
+                     side by side with definitions; accept, pick another, or mark "new concept".
+
+  Polarity queue    senses whose polarity is proposed, sorted by uncertainty (low coverage,
+                     'mixed', seed and evidence disagreeing, model disagreeing): the sense's
+                     definition and typical sentences, its feature words coloured by the list
+                     that matched them (positive / negative), the seed it came from or the
+                     propagation path (e.g. "antonym of 기쁨 (positive)"), the scores; set the
+                     label (and adjust scores), or confirm. Same human / machine flags.
+
+  Polarity is also shown in browsing: a small badge on each sense (+ / − / neutral / mixed,
+  with the scores on hover) on word and synset pages, and a polarity filter in search results
+  and lists.
+
+6.4 Statistics and export
+
+  Statistics  synsets, senses, lemmas per part of speech; human-reviewed vs machine-reviewed vs
+              proposed; ILI coverage; review progress per frequency band; reviewer activity
+              (people and agents); agent accuracy (share of machine decisions people confirmed
+              vs overturned, per agent and per action).
+  Export      build the WN-LMF file (section 7): human-reviewed only, or human- and
+              machine-reviewed; with validation results.
+
+  Polarity    distribution of labels per part of speech, coverage (share of senses with enough
+              evidence), and how each label was reached (seed, features, propagation, review).
+
+6.5 Agents as reviewers
+
+  The interface's actions are an HTTP API; an agent uses the same endpoints as the browser:
+    GET  /api/review/queue?kind=candidate&status=proposed&limit=50     items to review
+    GET  /api/review/candidate/<id>                                     everything the page shows
+    POST /api/review/candidate/<id>   {action, ...fields, rationale, confidence}
+    (likewise for synonym proposals, relations and ILI links)
+  The server stamps the decision with the agent's identity and kind = machine (from its API
+  key, never from the request body), sets the object's status to machine-reviewed, and refuses:
+    - changes to human-reviewed objects (409; the agent can post a comment instead),
+    - decisions without a rationale,
+    - reviews of objects proposed by the same model (section 2, rules).
+  Agents work in batches through the queue; each decision is committed on its own.
+
+  Human queue for agent work: /review/machine lists machine-reviewed items, sorted by
+  confidence (lowest first) and with disagreements on top; each shows the agent's decision
+  and rationale with two buttons, Confirm (-> human-reviewed) and Overturn (opens the normal
+  review panel). A setting picks a random sample rate for high-confidence decisions to audit.
+
+
+7. EXPORT
+---------
+
+Format: WN-LMF (the Global WordNet Association's XML format, version 1.1 or later), one
+<Lexicon id="kown" language="ko" version="..." license="..."> with:
+  <LexicalEntry> per (lemma, pos) with <Lemma writtenForm="구름" partOfSpeech="n"/> and one
+  <Sense synset="kown-0001-n"> per sense (sense relations inside the sense);
+  <Synset id="kown-0001-n" ili="i35545" partOfSpeech="n"> with <Definition>, <Example>s and
+  <SynsetRelation relType="hypernym" target="..."/>; ili="" for concepts without one, plus an
+  <ILIDefinition> (in English) for those proposed as new concepts.
+Export reviewed (and imported) synsets and the relations between them, in one of two modes:
+human-reviewed only (the conservative release), or human- and machine-reviewed (the full
+release). Record each object's review flag in the file: as dc:source / a note in the element's
+metadata (WN-LMF allows Dublin Core attributes such as dc:source, and a confidenceScore, on
+synsets, senses and relations; check the DTD of the version you export), e.g.
+dc:source="human-reviewed" or "machine-reviewed:<agent>" with the agent's confidence as
+confidenceScore, or as two lexicon files (kown-human,
+kown-machine) if consumers need to load them separately. Validate by loading
+the file with the `wn` package (wn.add("kown.xml")) and checking that every target exists and
+there are no hypernymy cycles. Choose a licence compatible with the corpus and any seed wordnet.
+
+Polarity: WN-LMF has no element for it, so it ships as a separate table next to the XML,
+kown-polarity.tsv (SentiWordNet-style), one row per sense:
+  sense_id  synset_id  ili  lemma  pos  pos_score  neg_score  obj_score  label  review_flag
+with the same two release modes (human-reviewed only, or human- and machine-reviewed).
+
+
+8. QUALITY CHECKS
+-----------------
+
+  Analyzer      200 random targets checked by hand: lemma and part of speech right in > 95%?
+                Conjugated verbs/adjectives and noun + 하다 verbs especially.
+  Vocabulary    no particles, endings, names or numbers in the top 1,000 lemmas.
+  Encoder       a development set of ~50 ambiguous lemmas with known senses (배 boat / pear /
+                belly; 눈 eye / snow; 말 horse / speech; 다리 leg / bridge; 차 car / tea ...):
+                same-sense pairs score higher than different-sense pairs; tune the clustering
+                threshold on it. Run steps 1-6 on a small vocabulary (200 lemmas, 200 usages
+                each) before the full run.
+  Clusters      on the development set: candidates per true sense (over-splitting) and senses
+                per candidate (mixing). Expect over-splitting by topic; the merge check (step 7c)
+                and review handle it.
+  Definitions   a sample of 100 proposed definitions rated by a reviewer: correct / fixable /
+                wrong.
+  ILI           50 accepted links checked by a second reviewer.
+  Agreement     a sample reviewed twice by different people (if there are several reviewers).
+  Polarity      hold out 20% of the seed words, run the automatic polarity without them, and
+                compare (accuracy per label, per part of speech); a reviewer rates 100 random
+                non-seed senses; agreement between the feature-word score and the model check.
+  Agents        per agent and action: share of its decisions that people confirmed when
+                audited (random sample, not only the low-confidence ones), and calibration
+                (does confidence 0.9 mean ~90% confirmed?). Lower an agent's auto-acceptance
+                scope, or retire it, when its audited accuracy drops.
+
+
+9. COSTS AND SCALE (for 20,000 lemmas x 2,000 usages = ~40M usages)
+------------------------------------------------------------------
+
+  analyse       CPU, Kiwi: the slowest batch step; budget hours on 16-32 cores for a few
+                billion characters (analyse only documents needed to fill the quotas)
+  sample        CPU, ~1 h
+  encode        1 GPU, ~11 h (or proportionally less with more GPUs)
+  cluster       CPU, ~40 min on 20 cores
+  define        depends on the model: ~60k candidates x (1 + purity + merge pairs) calls
+  storage       corpus ~20-50 GB; vectors ~20 GB; database ~2 GB
+  review        the real cost for people: at ~1 minute per candidate, ~60k candidates is
+                ~1,000 hours. With an agent first pass, people mostly confirm (seconds each)
+                and spend their time on low-confidence items, disagreements and audits; the
+                rest can ship as machine-reviewed. Pre-fill everything (definition, examples,
+                ILI, synset) so most human decisions are one click.
+  agent review  one model call per item (more for merges/splits); budget like step 7.
+
+
+10. DECISIONS TO MAKE BEFORE STARTING
+-------------------------------------
+
+  - Start A (from scratch) or B (seeded with an existing Korean wordnet; licence?).
+  - Encoder: train a Korean LexSPLADE-style sparse encoder, or use a dense one (cluster
+    descriptions then come from co-occurring words).
+  - Target span: the stem only (구름 in 구름이) is recommended; decide once.
+  - Noun + 하다 verbs: separate verb lemmas (recommended, as in Korean dictionaries) or senses
+    of the noun.
+  - Definitions in Korean only, or Korean + English (English helps ILI linking and proposals
+    of new ILI concepts).
+  - Number of lemmas (N) and usages per lemma; one reviewer or several (sign-in, agreement).
+  - Which agents review, with which models (different from the proposing model), which actions
+    they may take (e.g. accept/reject only; merges and splits left to people), and the audit
+    rate of their decisions.
+  - Whether releases include machine-reviewed objects, and how the flag is shown to users.
+  - Polarity: the label set (positive / negative / neutral, plus 'mixed'?), the thresholds, and
+    the format of the seed and feature word lists (section 11.2).
+  - Licence of the exported wordnet.
+
+
+11. SENSE POLARITY
+------------------
+
+11.1 What is annotated
+
+The polarity of a sense is the evaluation the word carries in that sense (its connotation):
+착하다 "good-natured" is positive, 비겁하다 "cowardly" negative, 책상 "desk" neutral. It is a
+property of the sense, not of the word (독하다: "strong (of a drink)" vs "vicious") and not of
+the example sentence (a neutral word in an angry sentence stays neutral). It is stored per
+sense, because synonyms can differ in connotation (죽다 / 돌아가시다 "die": same synset,
+different register); a synset's polarity, when shown, is the mean of its senses.
+
+Each sense gets three scores, as in SentiWordNet: positive, negative and objective, each 0-1,
+summing to 1, and a label derived from them: positive, negative, neutral, or mixed.
+
+11.2 Inputs (provided with the project)
+
+  seed_words.tsv     words whose polarity is known:
+                       lemma <TAB> pos (n/v/a/r, or empty: any) <TAB> polarity <TAB> strength
+                       좋다   a   positive   1.0
+                       슬픔   n   negative   1.0
+                       기쁘다 a   positive   0.8
+  feature_words.tsv  indicator words: words that, when they are among a sense's feature words,
+                     signal its polarity (e.g. 칭찬 praise, 사랑 love, 범죄 crime, 고통 pain):
+                       word <TAB> polarity <TAB> weight
+  If one combined list is provided, it serves both roles. Polarity values: positive, negative,
+  neutral. Words are in dictionary form (lemmas), analysed with the same analyzer as the
+  corpus (step 1) so that forms match.
+
+A sense's feature words are:
+  - the top terms of its candidate(s) from step 6, with their centroid weights (for a reviewed
+    sense, the merged terms of every candidate accepted into it);
+  - the content words of its definition (lemmatised), with a lower weight (e.g. 0.5);
+  - optionally, the content words around the target in its typical sentences (weight 0.25).
+
+11.3 Automatic annotation
+
+  a) Seeds. A seed word whose lemma (and pos) has a single sense: that sense gets the seed's
+     polarity directly (method = seed). A seed word with several senses: the seed is only a
+     prior for each sense (added to the evidence below with weight = strength); senses whose
+     evidence contradicts it are flagged for review (e.g. a seed listed as positive with one
+     clearly negative sense).
+
+  b) Feature-word evidence, per sense, with w_t the weight of feature word t and
+     strength_t / weight_t from the lists:
+         s+ = sum of w_t x strength_t over feature words t listed as positive
+         s- = sum of w_t x strength_t over feature words t listed as negative
+         W  = sum of w_t over all feature words of the sense
+         pos_score = s+ / W,  neg_score = s- / W,  obj_score = 1 - pos_score - neg_score
+         coverage  = (s+ + s-) / W
+     (clip pos + neg to 1). Label:
+         coverage < c_min                          -> neutral (not enough evidence)
+         (s+ - s-) / (s+ + s-) >=  t               -> positive
+         (s+ - s-) / (s+ + s-) <= -t               -> negative
+         otherwise                                 -> mixed
+     Start with c_min = 0.05 and t = 0.3, then tune on held-out seeds (section 8).
+
+  c) Propagation through the wordnet, after synsets and relations exist: iterative label
+     propagation over the sense graph, seeds and reviewed polarities held fixed:
+         same synset (synonyms)   pass scores with weight 0.9
+         similar-to, derivation   0.7  (e.g. 행복 -> 행복하다)
+         antonym                  0.9, positive and negative swapped
+         hypernym / hyponym       no propagation (a hyponym of a neutral concept can be
+                                  negative: 질병 "disease" under 상태 "state")
+     A sense's new scores are a weighted mean of its own evidence and its neighbours'; stop
+     when changes are below 0.01 (a few rounds). Record the path that moved a sense the most
+     as evidence ("antonym of 기쁨").
+
+  d) Model check (optional). Ask the reasoning model, with the sense's definition and two
+     typical sentences, whether the word as used there is positive, negative or neutral in
+     evaluation. Agreement raises confidence; disagreement sends the sense to the polarity
+     queue.
+
+11.4 Review
+
+Polarity is reviewed like any other object (section 6.3, polarity queue), by people or agents,
+and carries the same flags: proposed, machine-reviewed, human-reviewed. Reviewers see the
+evidence (matched feature words, seed, propagation path, model answer) and set the label and,
+if needed, the scores. Re-running 11.3 never changes a reviewed polarity; it only uses it as a
+fixed point for propagation. Priority for people: seeds with several senses, 'mixed', low
+coverage with a non-neutral model answer, and disagreements.
+

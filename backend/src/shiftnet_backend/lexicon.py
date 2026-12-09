@@ -270,11 +270,13 @@ def sense(conn: sqlite3.Connection, sense_id: str, attestations: int = 10) -> di
     return row
 
 
-def sense_texts(conn: sqlite3.Connection, lemma: str, per_sense: int = 8) -> dict[str, list[str]]:
-    """Examples and attestation quotes per sense of a word, used to tell discovered clusters apart
-    from senses already in the lexicon."""
+def sense_texts(conn: sqlite3.Connection, lemma: str, per_sense: int = 8, pos: str | None = None) -> dict[str, list[str]]:
+    """Examples and attestation quotes per sense of a word (of one part of speech when pos is given),
+    used to tell discovered clusters apart from senses already in the lexicon."""
     out: dict[str, list[str]] = {}
-    for r in conn.execute("select id, examples from senses where lemma_key = normalize_lemma(?)", (lemma,)).fetchall():
+    for r in conn.execute(
+        "select id, examples from senses where lemma_key = normalize_lemma(?) and (? is null or pos = ?)", (lemma, pos, pos)
+    ).fetchall():
         quotes = [q["quote"] for q in conn.execute(
             "select quote from attestations where sense_id = ? order by relevance desc limit ?", (r["id"], per_sense)
         )]

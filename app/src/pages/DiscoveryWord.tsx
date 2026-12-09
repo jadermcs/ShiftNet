@@ -70,17 +70,37 @@ export function DiscoveryWord() {
         </div>
       </div>
 
-      {w.candidates.map((c, i) => (
-        <CandidateCard key={c.id} c={c} n={i + 1} total={usages} lemma={w.lemma} lexicon={lexicon} />
+      {groups(w.candidates).map(([pos, cands]) => (
+        <section key={pos ?? 'all'} className="stack-10" aria-label={pos ?? 'Candidates'}>
+          {pos && (
+            <div className="group-head">
+              <h2>{POS_LABEL[pos]}</h2>
+              <span className="mono small muted">
+                {cands.length} {cands.length === 1 ? 'candidate' : 'candidates'} · {cands[0].run_usages.toLocaleString()} usages
+              </span>
+            </div>
+          )}
+          {cands.map((c, i) => (
+            <CandidateCard key={c.id} c={c} n={i + 1} lemma={w.lemma} lexicon={lexicon} />
+          ))}
+        </section>
       ))}
     </>
   );
 }
 
-function CandidateCard({ c, n, total, lemma, lexicon }: { c: Candidate; n: number; total: number; lemma: string; lexicon: Sense[] }) {
+const POS_LABEL: Record<Pos, string> = { noun: 'Noun', verb: 'Verb', adjective: 'Adjective', adverb: 'Adverb' };
+
+/** Candidates by part of speech, in POS_ORDER; candidates of runs not split by part of speech last. */
+function groups(cands: Candidate[]): [Pos | null, Candidate[]][] {
+  const keys: (Pos | null)[] = [...POS_ORDER, null];
+  return keys.map((k) => [k, cands.filter((c) => c.pos === k)] as [Pos | null, Candidate[]]).filter(([, cs]) => cs.length > 0);
+}
+
+function CandidateCard({ c, n, lemma, lexicon }: { c: Candidate; n: number; lemma: string; lexicon: Sense[] }) {
   const [more, setMore] = useState(false);
   const shown = more ? c.typical_usages : c.typical_usages.slice(0, 4);
-  const share = total ? Math.round((100 * c.size) / total) : 0;
+  const share = c.run_usages ? Math.round((100 * c.size) / c.run_usages) : 0;
 
   return (
     <section className={`card candidate${c.status !== 'pending' ? ' candidate-decided' : ''}`} aria-labelledby={`cand-${c.id}`}>
@@ -100,6 +120,15 @@ function CandidateCard({ c, n, total, lemma, lexicon }: { c: Candidate; n: numbe
               </span>
             ))}
           </div>
+          {c.proposed_gloss && (
+            <p className="candidate-gloss">
+              <span className="label">Proposed definition</span> {c.proposed_gloss}{' '}
+              <span className="mono small muted">
+                {c.gloss_model}
+                {c.gloss_same_sense === 0 && ' · read its two usages as different senses'}
+              </span>
+            </p>
+          )}
           {c.nearest_sense_id && (
             <p className="small fg2">
               Closest sense in the lexicon:{' '}
@@ -190,9 +219,11 @@ function ReviewPanel({ c, lexicon }: { c: Candidate; lexicon: Sense[] }) {
   const qc = useQueryClient();
   const firstYear = c.first_seen ? Number(c.first_seen.slice(0, 4)) : new Date().getFullYear();
   const [action, setAction] = useState<Action>(lexicon.length ? 'match' : 'promote');
-  const [senseId, setSenseId] = useState(c.nearest_sense_id ?? lexicon[0]?.id ?? '');
-  const [pos, setPos] = useState<Pos>(c.nearest_pos ?? 'noun');
-  const [gloss, setGloss] = useState('');
+  // Senses of the candidate's part of speech first.
+  const options = c.pos ? [...lexicon.filter((s) => s.pos === c.pos), ...lexicon.filter((s) => s.pos !== c.pos)] : lexicon;
+  const [senseId, setSenseId] = useState(c.nearest_sense_id ?? options[0]?.id ?? '');
+  const [pos, setPos] = useState<Pos>(c.pos ?? c.nearest_pos ?? 'noun');
+  const [gloss, setGloss] = useState(c.proposed_gloss ?? '');
   const [parent, setParent] = useState('');
   const [shift, setShift] = useState<ShiftType>('metaphor');
   const [dateLabel, setDateLabel] = useState(String(firstYear));
@@ -242,7 +273,7 @@ function ReviewPanel({ c, lexicon }: { c: Candidate; lexicon: Sense[] }) {
           <Field label="Sense" required hint="Its 3 most typical usages are quoted as attestations of that sense.">
             {lexicon.length ? (
               <select className="input" value={senseId} onChange={(e) => setSenseId(e.target.value)}>
-                {lexicon.map((s) => (
+                {options.map((s) => (
                   <option key={s.id} value={s.id}>
                     {senseTag(s)} · {s.gloss}
                   </option>
@@ -264,7 +295,12 @@ function ReviewPanel({ c, lexicon }: { c: Candidate; lexicon: Sense[] }) {
               ))}
             </select>
           </Field>
-          <Field label="Gloss" required wide hint="A WordNet-style definition of this use of the word.">
+          <Field
+            label="Gloss"
+            required
+            wide
+            hint={c.proposed_gloss ? 'Pre-filled with the definition model’s proposal: edit it as needed.' : 'A WordNet-style definition of this use of the word.'}
+          >
             <textarea className="input textarea" rows={2} maxLength={300} value={gloss} onChange={(e) => setGloss(e.target.value)} />
           </Field>
           <Field label="Parent sense" hint="The sense it grew from; none for a root sense.">

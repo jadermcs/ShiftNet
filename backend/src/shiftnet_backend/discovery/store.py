@@ -38,10 +38,10 @@ class ReviewError(ValueError):
 
 def save_run(conn: sqlite3.Connection, r: RunResult) -> UUID:
     run_id = conn.execute(
-        """insert into discovery_runs (lemma, forms, corpus, dumps, model, params, usage_count, noise_count, finished_at)
-           values (?, ?, ?, ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')) returning id""",
+        """insert into discovery_runs (lemma, pos, forms, corpus, dumps, model, params, usage_count, noise_count, finished_at)
+           values (?, ?, ?, ?, ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')) returning id""",
         (
-            r.lemma, r.forms, r.corpus, r.dumps, r.model, r.params,
+            r.lemma, r.pos, r.forms, r.corpus, r.dumps, r.model, r.params,
             len(r.usages) if r.usage_count is None else r.usage_count,
             r.assignments.count(-1) if r.noise_count is None else r.noise_count,
         ),
@@ -237,3 +237,30 @@ def promote(conn: sqlite3.Connection, candidate_id: UUID | str, p: PromoteIn) ->
 def reject(conn: sqlite3.Connection, candidate_id: UUID | str, note: str | None = None) -> CandidateRef:
     c = _pending(conn, candidate_id)
     return _decide(conn, c["id"], CandidateStatus.rejected, None, note)
+
+
+def drop_bulk_runs(conn: sqlite3.Connection, tag: str) -> dict[str, int]:
+    """Remove what a bulk import under `tag` left to review: runs whose candidates are all pending are
+    deleted with their usages; in runs with a reviewed candidate, only the pending candidates (and
+    their usages) go, so every review and the attestations it produced stay."""
+    runs = conn.execute(
+        """select r.id, exists (select 1 from sense_candidates c where c.run_id = r.id and c.status <> 'pending') as reviewed
+           from discovery_runs r where r.bulk_tag = ?""",
+        (tag,),
+    ).fetchall()
+    gone = [r["id"] for r in runs if not r["reviewed"]]
+    kept = [r["id"] for r in runs if r["reviewed"]]
+    for i in range(0, len(gone), 500):
+        chunk = gone[i : i + 500]
+        conn.execute(f"delete from corpus_usages where run_id in ({', '.join('?' * len(chunk))})", chunk)
+        conn.execute(f"delete from sense_candidates where run_id in ({', '.join('?' * len(chunk))})", chunk)
+        conn.execute(f"delete from discovery_runs where id in ({', '.join('?' * len(chunk))})", chunk)
+    pending = 0
+    for rid in kept:
+        ids = [r["id"] for r in conn.execute("select id from sense_candidates where run_id = ? and status = 'pending'", (rid,))]
+        if ids:
+            ph = ", ".join("?" * len(ids))
+            conn.execute(f"delete from corpus_usages where candidate_id in ({ph}) and attestation_id is null", ids)
+            conn.execute(f"delete from sense_candidates where id in ({ph})", ids)
+            pending += len(ids)
+    return {"runs_deleted": len(gone), "runs_kept": len(kept), "pending_candidates_deleted": pending}

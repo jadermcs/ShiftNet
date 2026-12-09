@@ -10,8 +10,10 @@ re-run or resumed:
   sample    pass 2: a uniform sample of each lemma's usages, the same quota per snapshot, each
             context cut to fit the encoder
   encode    LexSPLADE on every sampled usage, top-k dimensions kept; one process per GPU
+  tag       the part of speech of the target word in each usage (spaCy), so that cluster --by-pos
+            can cluster a lemma's noun, verb, adjective and adverb usages apart
   cluster   give each usage of an ambiguous form (leaves, saw) its lemma in context, then cluster
-            each lemma's usages
+            each lemma's usages (with --by-pos: each lemma and part of speech)
   import    store the runs as discovery_runs / sense_candidates / corpus_usages, ready for review
 
 Why it is fast:
@@ -659,6 +661,114 @@ class Vectors:
         return from_topk(I, V, self.dim)
 
 
+# tag ------------------------------------------------------------------------------------------
+
+POS_TAGS = ("noun", "verb", "adjective", "adverb")  # tags.npy codes 0–3; 4 = anything else, -1 = not tagged
+OTHER = 4
+UPOS = {"NOUN": 0, "VERB": 1, "AUX": 1, "ADJ": 2, "ADV": 3}  # PROPN (names), NUM, X … count as other
+
+Tagger = Callable[[list[str]], list[list[tuple[int, int, str]]]]  # texts → per text [(start, end, UPOS)]
+
+
+def spacy_tagger(model: str = "en_core_web_sm") -> Tagger:
+    """spaCy's tagger only (no parser, entities or lemmas): about 20x faster than the full pipeline."""
+    import spacy
+
+    nlp = spacy.load(model, disable=["parser", "ner", "lemmatizer"])
+
+    def tag(texts: list[str]) -> list[list[tuple[int, int, str]]]:
+        return [[(t.idx, t.idx + len(t), t.pos_) for t in doc] for doc in nlp.pipe(texts, batch_size=512)]
+
+    return tag
+
+
+def target_pos(tokens: list[tuple[int, int, str]], start: int) -> int:
+    """The code of the token that holds character `start` (the target word), OTHER if none does."""
+    for a, b, upos in tokens:
+        if a <= start < b:
+            return UPOS.get(upos, OTHER)
+        if a > start:
+            break
+    return OTHER
+
+
+def _load_tagger(spec: str) -> Tagger:
+    """"spacy:<model>", or "<module>:<function>" for a function returning a Tagger (tests use one)."""
+    kind, _, arg = spec.partition(":")
+    if kind == "spacy":
+        return spacy_tagger(arg or "en_core_web_sm")
+    import importlib
+
+    return getattr(importlib.import_module(kind), arg)()
+
+
+class _T:  # per-worker tagging state
+    usages = None
+    tagger: Tagger
+
+
+def _init_tag(workdir: str, spec: str) -> None:
+    _T.usages = load_usages(Path(workdir))
+    _T.tagger = _load_tagger(spec)
+
+
+def _tag_chunk(span: tuple[int, int]) -> tuple[int, np.ndarray]:
+    a, b = span
+    t = _T.usages.slice(a, b - a)
+    starts = t.column("target_start").to_pylist()
+    tokens = _T.tagger(t.column("context").to_pylist())
+    return a, np.array([target_pos(tk, s) for tk, s in zip(tokens, starts)], dtype=np.int8)
+
+
+def tag(workdir: Path, tagger: str = "spacy:en_core_web_sm", workers: int = os.cpu_count() or 1,
+        chunk: int = 20_000) -> None:
+    """Tag the target word of every usage with its part of speech, resuming where it stopped.
+    Writes tags/tags.npy (one int8 per usage, in load_usages order; codes in POS_TAGS)."""
+    from numpy.lib.format import open_memmap
+
+    n = load_usages(workdir).num_rows
+    out = workdir / "tags"
+    out.mkdir(exist_ok=True)
+    progress = out / "progress.json"
+    p = _read_json(progress) if progress.exists() else None
+    if p and (p["rows"], p["tagger"], p["chunk"]) != (n, tagger, chunk):
+        raise ValueError(f"{progress} was written for other rows or another tagger: delete tags/ to start over")
+    done = set(p["done"]) if p else set()
+    tags = open_memmap(out / "tags.npy", mode="r+" if p else "w+", dtype=np.int8, shape=(n,))
+    if not p:
+        tags[:] = -1
+    todo = [(a, min(n, a + chunk)) for a in range(0, n, chunk) if a not in done]
+
+    def store(a: int, codes: np.ndarray) -> None:
+        tags[a : a + len(codes)] = codes
+        tags.flush()
+        done.add(a)
+        _write_json(progress, {"rows": n, "tagger": tagger, "chunk": chunk, "done": sorted(done)})
+        log.info("tag: %d/%d chunks", len(done), -(-n // chunk))
+
+    if workers <= 1:
+        _init_tag(str(workdir), tagger)
+        for span in todo:
+            store(*_tag_chunk(span))
+    else:
+        with _pool(workers, _init_tag, (str(workdir), tagger)) as pool:
+            for a, codes in pool.imap_unordered(_tag_chunk, todo):
+                store(a, codes)
+    if not p and not todo:
+        _write_json(progress, {"rows": n, "tagger": tagger, "chunk": chunk, "done": []})
+
+
+def load_tags(workdir: Path) -> np.ndarray:
+    """tags/tags.npy, after checking that the tag stage finished."""
+    progress = workdir / "tags" / "progress.json"
+    if not progress.exists():
+        raise ValueError("no part-of-speech tags: run `shiftnet bulk tag` first")
+    p = _read_json(progress)
+    if len(p["done"]) != -(-p["rows"] // p["chunk"]):
+        raise ValueError(f"tag stage not finished ({len(p['done'])}/{-(-p['rows'] // p['chunk'])} chunks)")
+    return np.load(workdir / "tags" / "tags.npy", mmap_mode="r")
+
+
 # cluster --------------------------------------------------------------------------------------
 
 
@@ -748,7 +858,8 @@ def _init_cluster(workdir: str, names: list[str], forms: dict[str, list[str]], o
 
 
 def cluster_lemma(lemma: str, forms: list[str], ids: np.ndarray, usages, vectors: Vectors, dumps: list[str],
-                  threshold: float, min_size: int, typical: int, borderline: int, seed: int) -> dict:
+                  threshold: float, min_size: int, typical: int, borderline: int, seed: int,
+                  pos: str | None = None) -> dict:
     """One lemma's usages → a stored run (RunResult JSON) plus its centroids (top 256 dimensions)."""
     ids = np.random.default_rng(seed).permutation(ids)  # clustering ties do not follow corpus order
     X = vectors.rows(ids)
@@ -771,8 +882,8 @@ def cluster_lemma(lemma: str, forms: list[str], ids: np.ndarray, usages, vectors
     keep = sorted(set(int(i) for i in keep))
 
     run = RunResult(
-        lemma=lemma, forms=forms, corpus=CORPUS, dumps=dumps, model=vectors.meta["model"],
-        params={"threshold": threshold, "min_size": min_size, "seed": seed},
+        lemma=lemma, pos=pos, forms=forms, corpus=CORPUS, dumps=dumps, model=vectors.meta["model"],
+        params={"threshold": threshold, "min_size": min_size, "seed": seed, **({"by_pos": True} if pos else {})},
         candidates=candidates,
         usages=[CorpusUsage(
             doc_id=t["doc_id"][i], dump=t["dump"][i], url=t["url"][i], crawled_on=t["crawled_on"][i],
@@ -792,14 +903,16 @@ def cluster_lemma(lemma: str, forms: list[str], ids: np.ndarray, usages, vectors
     return {"run": run.model_dump(mode="json"), "centroids": cents}
 
 
-def _cluster_batch(job: tuple[str, list[tuple[int, np.ndarray]]]) -> str:
+def _cluster_batch(job: tuple[str, list[tuple[int, int, np.ndarray]]]) -> str:
     path, items = job
     o = _C.opts
     lines = []
-    for li, ids in items:
+    for li, pi, ids in items:  # pi: index in POS_TAGS, or -1 when not split by part of speech
         lemma = _C.names[li]
         res = cluster_lemma(lemma, _C.forms.get(lemma, []), ids, _C.usages, _C.vectors, o["dumps"],
-                            o["threshold"], o["min_size"], o["typical"], o["borderline"], o["seed"] + li)
+                            o["threshold"], o["min_size"], o["typical"], o["borderline"],
+                            o["seed"] + li if pi < 0 else o["seed"] + 4 * li + pi,
+                            POS_TAGS[pi] if pi >= 0 else None)
         lines.append(json.dumps(res, ensure_ascii=False))
     tmp = Path(path + ".tmp")
     with gzip.open(tmp, "wt") as f:
@@ -820,10 +933,17 @@ def cluster_all(
     seed: int = 42,
     batch: int = 50,
     workers: int = os.cpu_count() or 1,
+    by_pos: bool = False,
+    runs_dir: str = "runs",
 ) -> None:
     """Resolve ambiguous forms, then cluster each lemma with at least min_usages usages (at most
     max_usages, a random subset). Each candidate keeps its `typical` usages closest to the centroid
-    and `borderline` farthest ones for review; the others are counted, not stored."""
+    and `borderline` farthest ones for review; the others are counted, not stored.
+
+    by_pos: split each lemma's usages by the part of speech of the target word (the tag stage) and
+    cluster each part of speech on its own, so noun and verb senses never share a cluster. Usages
+    tagged as names or other parts of speech are left out, and each part of speech needs min_usages.
+    Runs go to workdir/<runs_dir>."""
     import pyarrow.compute as pc
 
     vocab = _read_json(workdir / "vocab.json")
@@ -839,20 +959,31 @@ def cluster_all(
     form_lemmas = [tuple(index.get(l, -1) for l in vocab["forms"].get(f, [])) for f in form_names]
     label = resolve(forms, form_lemmas, vectors, len(names), min_support=min_support)
 
-    order = np.argsort(label, kind="stable")
-    bounds = np.flatnonzero(np.diff(label[order])) + 1
+    if by_pos:
+        pos = np.asarray(load_tags(workdir), dtype=np.int64)
+        if len(pos) != len(label):
+            raise ValueError("tags/ was made for other usages: run the tag stage again")
+        # One group per lemma and part of speech; other tags are left out.
+        key = np.where((label >= 0) & (pos >= 0) & (pos < len(POS_TAGS)), label * len(POS_TAGS) + pos, -1)
+    else:
+        key = np.where(label >= 0, label * len(POS_TAGS), -1)
+
+    order = np.argsort(key, kind="stable")
+    bounds = np.flatnonzero(np.diff(key[order])) + 1
     groups = []
     rng = np.random.default_rng(seed)
     for ids in np.split(order, bounds):
-        li = int(label[ids[0]]) if len(ids) else -1
-        if li < 0 or len(ids) < min_usages:
+        k = int(key[ids[0]]) if len(ids) else -1
+        if k < 0 or len(ids) < min_usages:
             continue
+        li, pi = divmod(k, len(POS_TAGS))
         cap = min(max_usages, MAX_USAGES)
-        groups.append((li, np.sort(rng.choice(ids, cap, replace=False)) if len(ids) > cap else ids))
-    groups.sort(key=lambda g: g[0])  # vocabulary order: frequent lemmas first
-    log.info("cluster: %d lemmas with %d+ usages (of %d)", len(groups), min_usages, len(names))
+        groups.append((li, pi if by_pos else -1, np.sort(rng.choice(ids, cap, replace=False)) if len(ids) > cap else ids))
+    groups.sort(key=lambda g: (g[0], g[1]))  # vocabulary order: frequent lemmas first
+    log.info("cluster: %d %s with %d+ usages (of %d lemmas)", len(groups),
+             "lemma / part-of-speech groups" if by_pos else "lemmas", min_usages, len(names))
 
-    out = workdir / "runs"
+    out = workdir / runs_dir
     out.mkdir(exist_ok=True)
     jobs = []
     for b in range(0, len(groups), batch):
@@ -866,8 +997,8 @@ def cluster_all(
             log.info("cluster: %d/%d batches", i, len(jobs))
 
 
-def runs(workdir: Path) -> Iterator[dict]:
-    for path in sorted((workdir / "runs").glob("*.jsonl.gz")):
+def runs(workdir: Path, runs_dir: str = "runs") -> Iterator[dict]:
+    for path in sorted((workdir / runs_dir).glob("*.jsonl.gz")):
         with gzip.open(path, "rt") as f:
             for line in f:
                 if line.strip():
@@ -877,17 +1008,19 @@ def runs(workdir: Path) -> Iterator[dict]:
 # import ---------------------------------------------------------------------------------------
 
 
-def import_runs(conn_factory, workdir: Path, tag: str, encoder_factory: Callable[[], object], per_tx: int = 100) -> int:
-    """Store every clustered lemma not yet imported under `tag` (params.bulk). For a lemma already in
-    the lexicon, each candidate records the nearest existing sense, as in discover(). The encoder is
+def import_runs(conn_factory, workdir: Path, tag: str, encoder_factory: Callable[[], object], per_tx: int = 100,
+                runs_dir: str = "runs") -> int:
+    """Store every clustered lemma (and part of speech) not yet imported under `tag` (params.bulk). For
+    a lemma already in the lexicon, each candidate records the nearest existing sense, as in discover();
+    a run split by part of speech only compares with senses of that part of speech. The encoder is
     only loaded if some lemma needs it. Returns the number of runs stored."""
     from .. import lexicon
     from .pipeline import _prototypes
     from .store import save_run
 
     with conn_factory(False) as conn:
-        done = {r["lemma"] for r in conn.execute(
-            "select lemma from discovery_runs where bulk_tag = ?", (tag,))}
+        done = {(r["lemma"], r["pos"]) for r in conn.execute(
+            "select lemma, pos from discovery_runs where bulk_tag = ?", (tag,))}
         known = {r["l"] for r in conn.execute("select distinct lemma_key as l from senses")}
     encoder = None
     stored = 0
@@ -904,12 +1037,12 @@ def import_runs(conn_factory, workdir: Path, tag: str, encoder_factory: Callable
             pending.clear()
 
     with conn_factory(False) as read:
-        for item in runs(workdir):
+        for item in runs(workdir, runs_dir):
             r = RunResult.model_validate(item["run"])
-            if r.lemma in done:
+            if (r.lemma, r.pos) in done:
                 continue
             r.params = {**r.params, "bulk": tag}
-            existing = lexicon.sense_texts(read, r.lemma) if r.lemma in known and r.candidates else {}
+            existing = lexicon.sense_texts(read, r.lemma, pos=r.pos) if r.lemma in known and r.candidates else {}
             if existing:
                 encoder = encoder or encoder_factory()
                 sense_ids, prototypes = _prototypes(encoder, r.forms, existing)
@@ -954,8 +1087,11 @@ def describe(workdir: Path) -> dict:
         for p in sorted((workdir / "vectors").glob("*-of-*.json")):
             m = _read_json(p)
             out["encode"][p.stem] = f"{m['done']}/{m['hi'] - m['lo']}"
-    if (workdir / "runs").exists():
-        out["cluster"] = {"batches": len(list((workdir / "runs").glob("*.jsonl.gz")))}
+    if (p := workdir / "tags" / "progress.json").exists():
+        t = _read_json(p)
+        out["tag"] = f"{len(t['done'])}/{-(-t['rows'] // t['chunk'])} chunks"
+    for d in sorted(workdir.glob("runs*")):
+        out[f"cluster ({d.name})"] = {"batches": len(list(d.glob("*.jsonl.gz")))}
     return out
 
 

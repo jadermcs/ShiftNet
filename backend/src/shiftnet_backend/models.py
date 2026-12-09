@@ -253,6 +253,7 @@ class RunResult(BaseModel):
     """Everything a discovery run produces, ready to store."""
 
     lemma: str
+    pos: PartOfSpeech | None = None  # set when the lemma's usages were split by part of speech before clustering
     forms: list[str]
     corpus: str
     dumps: list[str]

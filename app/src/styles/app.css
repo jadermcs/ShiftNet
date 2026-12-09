@@ -727,3 +727,5 @@ pre.cite-text { font-size: 12px; line-height: 1.6; }
   .candidate { padding: 14px; }
 }
 .candidate .link-btn { align-self: flex-start; }
+.candidate-gloss { font-size: 15px; color: var(--sn-fg); line-height: 1.5; }
+.candidate-gloss .label { margin-right: 6px; }

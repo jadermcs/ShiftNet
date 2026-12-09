@@ -203,3 +203,109 @@ def test_take_rows_keeps_order_across_batches():
     t = pa.concat_tables([pa.table({"a": [f"x{i}" for i in range(k, k + 5)]}) for k in (0, 5, 10)])
     ids = [12, 0, 7, 3, 14, 7]
     assert bulk.take_rows(t, ids).column("a").to_pylist() == [f"x{i}" for i in ids]
+
+
+# Part of speech ---------------------------------------------------------------------------------
+
+
+def fake_tagger():
+    """A stand-in for spaCy: "leaves"/"leaving" after a subject are verbs, singular "cloud" (as in
+    "cloud server") is an adjective, "Page" a name, other words nouns."""
+    import re
+
+    def tag(texts):
+        out = []
+        for t in texts:
+            toks, prev = [], ""
+            for m in re.finditer(r"\w+|[^\w\s]", t):
+                w = m.group()
+                if not w[0].isalnum():
+                    upos = "PUNCT"
+                elif w.lower() in ("leaves", "leaving") and prev in ("she", "he", "usually"):
+                    upos = "VERB"
+                elif w == "cloud":
+                    upos = "ADJ"
+                elif w == "Page":
+                    upos = "PROPN"
+                else:
+                    upos = "NOUN"
+                toks.append((m.start(), m.end(), upos))
+                prev = w.lower()
+            out.append(toks)
+        return out
+
+    return tag
+
+
+def test_target_pos():
+    toks = [(0, 3, "DET"), (4, 10, "NOUN"), (11, 16, "VERB")]
+    assert [bulk.target_pos(toks, s) for s in (4, 7, 11, 0, 20)] == [0, 0, 1, bulk.OTHER, bulk.OTHER]
+
+
+@pytest.fixture(scope="module")
+def pos_runs(workdir):
+    bulk.tag(workdir, tagger="tests.test_bulk:fake_tagger", workers=2, chunk=50)
+    bulk.cluster_all(workdir, min_size=5, min_usages=10, min_support=10, workers=2, by_pos=True, runs_dir="runs-pos")
+    return {(r["run"]["lemma"], r["run"]["pos"]): r for r in bulk.runs(workdir, "runs-pos")}
+
+
+def test_clusters_per_part_of_speech(workdir, pos_runs):
+    tags = bulk.load_tags(workdir)
+    assert (tags >= 0).all()
+    assert {k for k in pos_runs if k[0] in ("cloud", "leaf", "leave")} == {
+        ("cloud", "noun"), ("cloud", "adjective"), ("leaf", "noun"), ("leave", "verb")}
+    noun, adj = pos_runs[("cloud", "noun")]["run"], pos_runs[("cloud", "adjective")]["run"]
+    assert (noun["usage_count"], adj["usage_count"]) == (60, 40)  # split before clustering
+    assert len(noun["candidates"]) == len(adj["candidates"]) == 1
+    assert noun["params"]["by_pos"] is True
+    assert not any(k[0] == "page" for k in pos_runs)  # tagged as a name: left out
+    bulk.tag(workdir, tagger="tests.test_bulk:fake_tagger", workers=1, chunk=50)  # resumes: nothing to do
+    with pytest.raises(ValueError, match="other rows or another tagger"):
+        bulk.tag(workdir, tagger="tests.test_bulk:fake_tagger", workers=1, chunk=60)
+
+
+def test_import_by_pos_and_drop_old_runs(workdir, pos_runs, db_path, conn):
+    from shiftnet_backend import db
+    from shiftnet_backend.discovery.store import drop_bulk_runs, match
+
+    def factory(write):
+        return db.transaction(db_path) if write else db.reader(db_path)
+
+    bulk.import_runs(factory, workdir, "old", lambda: BagEncoder(WORDS))
+    old = conn.execute("select id from sense_candidates where lemma = 'cloud' order by first_seen").fetchone()["id"]
+    with db.transaction(conn):
+        match(conn, old)  # one reviewed candidate: its run stays
+    n = bulk.import_runs(factory, workdir, "pos", lambda: BagEncoder(WORDS), runs_dir="runs-pos")
+    assert n == len(pos_runs)
+    rows = conn.execute("select pos, count(*) as n from discovery_runs where bulk_tag = 'pos' and lemma = 'cloud' group by pos").fetchall()
+    assert {r["pos"]: r["n"] for r in rows} == {"adjective": 1, "noun": 1}
+    near = conn.execute(
+        """select r.pos, c.nearest_sense_id from sense_candidates c join discovery_runs r on r.id = c.run_id
+           where r.bulk_tag = 'pos' and r.lemma = 'cloud'"""
+    ).fetchall()
+    assert {r["pos"]: r["nearest_sense_id"] for r in near}["noun"] == "cloud.n.02"
+
+    with db.transaction(conn):
+        out = drop_bulk_runs(conn, "old")
+    assert out["runs_kept"] == 1 and out["runs_deleted"] == len(_runs(workdir)) - 1
+    left = conn.execute(
+        "select c.status from sense_candidates c join discovery_runs r on r.id = c.run_id where r.bulk_tag = 'old'"
+    ).fetchall()
+    assert [r["status"] for r in left] == ["matched"]  # the review and its attestations stay
+    assert conn.execute("select count(*) as n from attestations where validation = 'automatic'").fetchone()["n"] >= 3
+
+
+def test_old_database_gets_the_new_column(tmp_path):
+    import sqlite3
+
+    from shiftnet_backend import db
+
+    path = tmp_path / "old.sqlite"
+    with db.reader(path) as c:
+        pass
+    raw = sqlite3.connect(path)  # rebuild discovery_runs without pos, as an older schema had it
+    raw.executescript("drop index discovery_runs_lemma_idx; drop index discovery_runs_bulk_idx; drop index discovery_runs_usage_idx;"
+                      "alter table discovery_runs drop column pos;")
+    raw.close()
+    with db.reader(path) as c:
+        assert "pos" in {r["name"] for r in c.execute("select name from pragma_table_xinfo('discovery_runs')")}

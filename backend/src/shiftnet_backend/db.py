@@ -160,7 +160,21 @@ def reader(path: str | os.PathLike | None = None) -> Iterator[sqlite3.Connection
         conn.close()
 
 
+# Columns added to existing tables since the first schema: (table, column, definition).
+COLUMNS = [
+    ("discovery_runs", "pos", "text check (pos in ('noun', 'verb', 'adjective', 'adverb'))"),
+    ("sense_candidates", "proposed_gloss", "text"),
+    ("sense_candidates", "gloss_model", "text"),
+    ("sense_candidates", "gloss_same_sense", "integer"),
+    ("sense_candidates", "gloss_at", "TIMESTAMP"),
+]
+
+
 def init(conn: sqlite3.Connection) -> None:
+    for table, column, definition in COLUMNS:  # before the script, whose indexes may use them
+        cols = {r["name"] for r in conn.execute(f"select name from pragma_table_xinfo('{table}')")}
+        if cols and column not in cols:
+            conn.execute(f"alter table {table} add column {column} {definition}")
     conn.executescript(SCHEMA.read_text())
 
 

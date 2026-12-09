@@ -1,0 +1,182 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 900" width="1600" height="900" font-family="Inter, 'Helvetica Neue', Helvetica, Arial, sans-serif">
+  <title>ShiftNet sense discovery pipeline</title>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#8C959F"/>
+    </marker>
+    <style>
+      .box { fill: #F6F7F9; stroke: #C9CED6; stroke-width: 1.5; }
+      .human { fill: #F1F4E4; stroke: #6B7A2A; stroke-width: 2; }
+      .result { fill: #1F2328; stroke: #1F2328; }
+      .num { font-size: 14px; font-weight: 600; fill: #8C959F; }
+      .h { font-size: 21px; font-weight: 700; fill: #1F2328; }
+      .d { font-size: 15px; fill: #444C56; }
+      .hw { font-size: 21px; font-weight: 700; fill: #FFFFFF; }
+      .dw { font-size: 15px; fill: #D0D7DE; }
+      .band { fill: none; stroke: #D0D7DE; stroke-width: 1.5; stroke-dasharray: 6 5; }
+      .bandlabel { font-size: 13px; font-weight: 600; letter-spacing: 0.08em; fill: #6E7781; }
+      .flow { stroke: #8C959F; stroke-width: 2; fill: none; }
+      .kv { font-size: 30px; font-weight: 700; fill: #1F2328; }
+      .kl { font-size: 14px; fill: #57606A; }
+    </style>
+  </defs>
+
+  <rect width="1600" height="900" fill="#FFFFFF"/>
+
+  <!-- Title -->
+  <text x="40" y="62" font-size="34" font-weight="700" fill="#1F2328">ShiftNet: discovering word senses in a web corpus</text>
+  <text x="40" y="96" font-size="18" fill="#57606A">Usages of each word are sampled across 12 years of crawls, encoded with LexSPLADE, split by part of speech, clustered into candidate senses, and reviewed into a dated lexicon.</text>
+
+  <!-- Bands -->
+  <rect class="band" x="24" y="128" width="1552" height="292" rx="14"/>
+  <text class="bandlabel" x="44" y="152">GPU WORKSTATION  ·  shiftnet bulk count → vocab → sample → encode → tag</text>
+  <rect class="band" x="24" y="478" width="664" height="292" rx="14"/>
+  <text class="bandlabel" x="668" y="502" text-anchor="end">GPU WORKSTATION  ·  shiftnet bulk cluster --by-pos</text>
+  <rect class="band" x="697" y="478" width="879" height="292" rx="14"/>
+  <text class="bandlabel" x="717" y="502">THIS MACHINE  ·  SQLite  ·  shiftnet bulk import, define, serve  ·  web app</text>
+
+  <!-- Row 1 -->
+  <g>
+    <path d="M40,190 a97,16 0 0 1 194,0 v184 a97,16 0 0 1 -194,0 z" class="box"/>
+    <path d="M40,190 a97,16 0 0 0 194,0" class="box" fill="none"/>
+    <text class="h" x="58" y="240">Corpus</text>
+    <text class="d" x="58" y="272">fineweb-edu, local</text>
+    <text class="d" x="58" y="295">8 Common Crawl</text>
+    <text class="d" x="58" y="318">snapshots, 2013–2025</text>
+    <text class="d" x="58" y="341">500k docs each</text>
+    <text class="d" x="58" y="364">(~20 GB)</text>
+  </g>
+  <g transform="translate(305,172)">
+    <rect class="box" width="194" height="220" rx="12"/>
+    <text class="num" x="18" y="32">1</text>
+    <text class="h" x="18" y="62">Count</text>
+    <text class="d" x="18" y="96">every word form,</text>
+    <text class="d" x="18" y="119">per snapshot</text>
+    <text class="d" x="18" y="142">~4B tokens,</text>
+    <text class="d" x="18" y="165">parallel passes</text>
+  </g>
+  <g transform="translate(570,172)">
+    <rect class="box" width="194" height="220" rx="12"/>
+    <text class="num" x="18" y="32">2</text>
+    <text class="h" x="18" y="62">Vocabulary</text>
+    <text class="d" x="18" y="96">lemmatise: WordNet</text>
+    <text class="d" x="18" y="119">+ learnt suffix rules</text>
+    <text class="d" x="18" y="142">top 20k content</text>
+    <text class="d" x="18" y="165">lemmas, no names</text>
+  </g>
+  <g transform="translate(836,172)">
+    <rect class="box" width="194" height="220" rx="12"/>
+    <text class="num" x="18" y="32">3</text>
+    <text class="h" x="18" y="62">Sample</text>
+    <text class="d" x="18" y="96">2,000 usages per</text>
+    <text class="d" x="18" y="119">lemma, same quota</text>
+    <text class="d" x="18" y="142">per snapshot; one</text>
+    <text class="d" x="18" y="165">sentence ≤ 64 tokens</text>
+  </g>
+  <g transform="translate(1101,172)">
+    <rect class="box" width="194" height="220" rx="12"/>
+    <text class="num" x="18" y="32">4</text>
+    <text class="h" x="18" y="62">Encode</text>
+    <text class="d" x="18" y="96">LexSPLADE</text>
+    <text class="d" x="18" y="119">(RoBERTa-large)</text>
+    <text class="d" x="18" y="142">target in context →</text>
+    <text class="d" x="18" y="165">top-128 sparse vector</text>
+  </g>
+  <g transform="translate(1366,172)">
+    <rect class="box" width="194" height="220" rx="12"/>
+    <text class="num" x="18" y="32">5</text>
+    <text class="h" x="18" y="62">Tag</text>
+    <text class="d" x="18" y="96">spaCy part of</text>
+    <text class="d" x="18" y="119">speech of the</text>
+    <text class="d" x="18" y="142">target word</text>
+    <text class="d" x="18" y="165">noun · verb · adj · adv</text>
+  </g>
+
+  <!-- Row 1 arrows -->
+  <path class="flow" d="M234,282 H301" marker-end="url(#arrow)"/>
+  <path class="flow" d="M499,282 H566" marker-end="url(#arrow)"/>
+  <path class="flow" d="M764,282 H832" marker-end="url(#arrow)"/>
+  <path class="flow" d="M1030,282 H1097" marker-end="url(#arrow)"/>
+  <path class="flow" d="M1295,282 H1362" marker-end="url(#arrow)"/>
+
+
+  <!-- Turn: Tag → Resolve -->
+  <path class="flow" d="M1463,392 V448 H137 V516" marker-end="url(#arrow)"/>
+
+  <!-- Row 2: y 522..742 -->
+  <g transform="translate(40,522)">
+    <rect class="box" width="194" height="220" rx="12"/>
+    <text class="num" x="18" y="32">6</text>
+    <text class="h" x="18" y="62">Resolve</text>
+    <text class="d" x="18" y="96">ambiguous forms by</text>
+    <text class="d" x="18" y="119">context centroid:</text>
+    <text class="d" x="18" y="142">leaves → leaf or</text>
+    <text class="d" x="18" y="165">leave</text>
+  </g>
+  <g transform="translate(261,522)">
+    <rect class="box" width="194" height="220" rx="12"/>
+    <text class="num" x="18" y="32">7</text>
+    <text class="h" x="18" y="62">Cluster</text>
+    <text class="d" x="18" y="96">each lemma × part</text>
+    <text class="d" x="18" y="119">of speech apart;</text>
+    <text class="d" x="18" y="142">average linkage,</text>
+    <text class="d" x="18" y="165">cosine ≥ 0.35, ≥ 10</text>
+  </g>
+  <g transform="translate(482,522)">
+    <rect class="box" width="194" height="220" rx="12"/>
+    <text class="num" x="18" y="32">8</text>
+    <text class="h" x="18" y="62">Describe</text>
+    <text class="d" x="18" y="96">top terms, usages</text>
+    <text class="d" x="18" y="119">per crawl year;</text>
+    <text class="d" x="18" y="142">keep 15 typical +</text>
+    <text class="d" x="18" y="165">5 borderline usages</text>
+  </g>
+  <g transform="translate(703,522)">
+    <rect class="box" width="194" height="220" rx="12"/>
+    <text class="num" x="18" y="32">9</text>
+    <text class="h" x="18" y="62">Import</text>
+    <text class="d" x="18" y="96">into SQLite as</text>
+    <text class="d" x="18" y="119">candidate senses;</text>
+    <text class="d" x="18" y="142">nearest lexicon sense</text>
+    <text class="d" x="18" y="165">of the same POS</text>
+  </g>
+  <g transform="translate(924,522)">
+    <rect class="box" width="194" height="220" rx="12"/>
+    <text class="num" x="18" y="32">10</text>
+    <text class="h" x="18" y="62">Define</text>
+    <text class="d" x="18" y="96">reasoning model reads</text>
+    <text class="d" x="18" y="119">a pair of typical</text>
+    <text class="d" x="18" y="142">usages → proposed</text>
+    <text class="d" x="18" y="165">gloss for review</text>
+  </g>
+  <g transform="translate(1145,522)">
+    <rect class="human" width="194" height="220" rx="12"/>
+    <text class="num" x="18" y="32" fill="#556221">11</text>
+    <text class="h" x="18" y="62">Review</text>
+    <text class="d" x="18" y="96">web app · Discovery</text>
+    <text class="d" x="18" y="119">match to a sense,</text>
+    <text class="d" x="18" y="142">add a new sense,</text>
+    <text class="d" x="18" y="165">or reject</text>
+  </g>
+  <g transform="translate(1366,522)">
+    <rect class="result" width="194" height="220" rx="12"/>
+    <text class="hw" x="18" y="62">Lexicon</text>
+    <text class="dw" x="18" y="96">dated senses with</text>
+    <text class="dw" x="18" y="119">parent senses and</text>
+    <text class="dw" x="18" y="142">web attestations,</text>
+    <text class="dw" x="18" y="165">checked by a person</text>
+  </g>
+
+  <!-- Row 2 arrows -->
+  <path class="flow" d="M234,632 H257" marker-end="url(#arrow)"/>
+  <path class="flow" d="M455,632 H478" marker-end="url(#arrow)"/>
+  <path class="flow" d="M676,632 H699" marker-end="url(#arrow)"/>
+  <path class="flow" d="M897,632 H920" marker-end="url(#arrow)"/>
+  <path class="flow" d="M1118,632 H1141" marker-end="url(#arrow)"/>
+  <path class="flow" d="M1339,632 H1362" marker-end="url(#arrow)"/>
+
+  <!-- Footer -->
+  <text x="40" y="812" font-size="17" fill="#1F2328"><tspan font-weight="700">37.6M</tspan> usages encoded  ·  <tspan font-weight="700">17,894</tspan> lemmas clustered  ·  <tspan font-weight="700">58,400</tspan> candidate senses (before the split by part of speech)</text>
+  <text x="40" y="844" font-size="15" fill="#57606A">Encoding ≈ 11 h on one RTX 5060 Ti (~1,000 usages/s). Tagging and clustering reuse the stored vectors: nothing is encoded again.</text>
+  <text x="40" y="868" font-size="15" fill="#57606A">Crawl dates show a usage existed by then (2013 at the earliest); they are not the date a sense was born.</text>
+</svg>

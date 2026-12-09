@@ -154,6 +154,7 @@ create table if not exists discovery_runs (
     || substr('89ab', 1 + abs(random()) % 4, 1) || substr(hex(randomblob(2)), 2) || '-' || hex(randomblob(6)))),
   lemma text not null check (length(trim(lemma)) > 0),
   lemma_key text generated always as (normalize_lemma(lemma)) stored,
+  pos text check (pos in ('noun', 'verb', 'adjective', 'adverb')),  -- set when clustered per part of speech
   forms JSON not null check (json_array_length(forms) > 0),
   corpus text not null,
   dumps JSON not null default '[]',
@@ -185,6 +186,10 @@ create table if not exists sense_candidates (
   year_counts JSON not null default '{}',
   nearest_sense_id text references senses (id) on delete set null,
   nearest_score real,
+  proposed_gloss text,                          -- from the definition model (discovery/define.py)
+  gloss_model text,
+  gloss_same_sense integer,                     -- did the model judge its two usages one sense (1/0, null: no answer)
+  gloss_at TIMESTAMP,
   status text not null default 'pending' check (status in ('pending', 'matched', 'promoted', 'rejected')),
   sense_id text references senses (id) on delete set null,
   review_note text,

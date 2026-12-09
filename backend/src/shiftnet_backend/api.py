@@ -365,19 +365,22 @@ def discovery_word(conn: sqlite3.Connection, lemma: str) -> dict | None:
     """A word's discovery runs and candidate senses, largest cluster first, each with its most typical and
     most borderline usages and the nearest existing sense."""
     runs = conn.execute(
-        """select id, lemma, forms, corpus, dumps, model, usage_count, noise_count, started_at, bulk_tag
+        """select id, lemma, pos, forms, corpus, dumps, model, usage_count, noise_count, started_at, bulk_tag
            from discovery_runs where lemma_key = normalize_lemma(?) order by started_at desc""",
         (lemma,),
     ).fetchall()
     if not runs:
         return None
     cands = conn.execute(
-        f"""select c.id, c.run_id, c.cluster, c.size, c.status, c.terms, c.first_seen, c.last_seen, c.year_counts,
+        f"""select c.id, c.run_id, r.pos, r.usage_count as run_usages, c.cluster, c.size, c.status, c.terms,
+                   c.first_seen, c.last_seen, c.year_counts,
                    c.nearest_sense_id, c.nearest_score, c.sense_id, c.review_note, c.decided_at,
+                   c.proposed_gloss, c.gloss_model, c.gloss_same_sense,
                    n.gloss as nearest_gloss, n.pos as nearest_pos, n.sense_num as nearest_sense_num
-            from sense_candidates c left join senses n on n.id = c.nearest_sense_id
+            from sense_candidates c join discovery_runs r on r.id = c.run_id
+            left join senses n on n.id = c.nearest_sense_id
             where c.run_id in ({db.placeholders(runs)})
-            order by c.status <> 'pending', c.size desc, c.cluster""",
+            order by pos_order(r.pos), c.status <> 'pending', c.size desc, c.cluster""",
         [r["id"] for r in runs],
     ).fetchall()
     for c in cands:
